@@ -1,10 +1,48 @@
 import os
+import json
+from contextlib import contextmanager
+from urllib.parse import quote
+import gzip
+import hashlib
+import tempfile
+from pathlib import Path
 import sqlite3
 import discord
-from discord.ext import commands
+from discord import app_commands
 
 TOKEN = os.getenv("DISCORD_TOKEN")
-DB_PATH = os.getenv("GRIMOIRE_DB", "grimoire.db")
+
+# The master reference database is split into compressed pieces so each file
+# fits GitHub's browser-upload limit. Unpack into a temporary local directory
+# on startup; never overwrite the existing database or a Railway volume.
+MASTER_PARTS = ['grimoire-v1.0.1-01.db.gz', 'grimoire-v1.0.1-02.db.gz', 'grimoire-v1.0.1-03.db.gz']
+MASTER_SHA256 = '40fb116cd4c407e05bdc7d7b24182bcb953f6dc719a9efb289625e1a555bbb17'
+_master_temp = None
+
+
+def prepare_database():
+    global _master_temp
+    root = Path(__file__).resolve().parent
+    parts = [root / name for name in MASTER_PARTS]
+    missing = [part.name for part in parts if not part.is_file()]
+    if missing:
+        raise RuntimeError("Missing master database file(s): " + ", ".join(missing))
+    _master_temp = tempfile.TemporaryDirectory(prefix="grimoire-master-")
+    target = Path(_master_temp.name) / "grimoire.db"
+    digest = hashlib.sha256()
+    with target.open("wb") as destination:
+        for part in parts:
+            with gzip.open(part, "rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    destination.write(chunk)
+                    digest.update(chunk)
+    if digest.hexdigest() != MASTER_SHA256:
+        raise RuntimeError("Master database checksum mismatch; refusing to start")
+    print("Loaded Grimoire master database v1.0.1", flush=True)
+    return str(target)
+
+
+DB_PATH = prepare_database()
 
 ALIASES = {
     "smol": "smolach",
@@ -73,15 +111,26 @@ RAW_EVADE_KEYS = {
 if not TOKEN:
     raise ValueError("Missing DISCORD_TOKEN environment variable")
 
-intents = discord.Intents.default()
-intents.message_content = True
-bot = commands.Bot(command_prefix="!", intents=intents)
+class GrimoireClient(discord.Client):
+    def __init__(self):
+        super().__init__(intents=discord.Intents.default())
+        self.tree = app_commands.CommandTree(self)
+
+    async def setup_hook(self):
+        synced = await self.tree.sync()
+        print(f"Synced {len(synced)} global Grimoire command(s)", flush=True)
+
+bot = GrimoireClient()
 
 
+@contextmanager
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(Path(DB_PATH).as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 def fmt_num(value):
@@ -404,503 +453,328 @@ def chunk_lines(lines, max_len=1000):
     return chunks
 
 
+# Grimoire interactive interface. All results use one private Discord message.
+PURPLE = 0x9474D5
+PAGE_SIZE = 15
+CATEGORIES = {"item": "Items & Gear", "mob": "Mobs & Bosses", "skill": "Skills", "zone": "Zones"}
+
+
+def text(value):
+    return discord.utils.escape_markdown(str(value))
+
+
+def make_page(title, description=""):
+    return discord.Embed(title=str(title)[:256], description=str(description)[:3900], color=PURPLE)
+
+
+def pages_from_lines(title, lines, intro=""):
+    # Preserve all records, including long individual descriptions.
+    chunks = []
+    current = ""
+    for line in lines:
+        for start in range(0, max(1, len(line)), 2900):
+            part = line[start:start + 2900]
+            if current and len(current) + len(part) + 1 > 3000:
+                chunks.append(current)
+                current = ""
+            current += ("\n" if current else "") + part
+    chunks.append(current or "No reference data available.")
+    pages = []
+    for i, chunk in enumerate(chunks):
+        e = make_page(title, (intro[:700] + "\n\n" if intro else "") + chunk)
+        e.set_footer(text=f"Master's Grimoire • {i+1}/{len(chunks)}")
+        pages.append(e)
+    return pages
+
+
+def fetch(sql, args=()):
+    with get_db() as conn:
+        return conn.execute(sql, args).fetchall()
+
+
+def search_records(category, query, page=0, zone_id=None):
+    table, idcol = {"item": ("items", "id"), "mob": ("mobs", "id"), "skill": ("skills", "skill_id"), "zone": ("zones", "id")}[category]
+    q = query.strip().lower()
+    if category == "mob":
+        alias = find_boss(q) if q in BOSS_ALIASES or q in BOSSES else None
+        if alias:
+            q = str(alias["id"])
+        else:
+            q = ALIASES.get(q, q)
+    args = []
+    if zone_id is not None:
+        where = "id IN (SELECT mob_id FROM reference_spawns WHERE zone_id=? UNION SELECT mob_id FROM mob_spawns WHERE zone_id=?)"
+        args = [zone_id, zone_id]
+    elif q.isascii() and q.isdigit() and len(q) <= 18:
+        where = f"{idcol}=?"
+        args = [int(q)]
+    else:
+        escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        where = "lower(name) LIKE ? ESCAPE '\\'"
+        args = [f"%{escaped}%"]
+    count = fetch(f"SELECT count(*) AS n FROM {table} WHERE {where}", args)[0]["n"]
+    max_page = max(0, (count - 1)//PAGE_SIZE)
+    page = max(0, min(page, max_page))
+    rows = fetch(f"SELECT {idcol} AS id, name FROM {table} WHERE {where} ORDER BY CASE WHEN lower(name)=? THEN 0 ELSE 1 END, name COLLATE NOCASE, {idcol} LIMIT ? OFFSET ?", [*args, q, PAGE_SIZE, page*PAGE_SIZE])
+    return rows, count, page, max_page
+
+
+def classes(value):
+    try:
+        return ", ".join(json.loads(value)) if value else None
+    except (ValueError, TypeError):
+        return None
+
+
+def add_value(lines, label, value, suffix=""):
+    if value is not None and value != "":
+        lines.append(f"**{label}:** {text(fmt_num(value))}{suffix}")
+
+
+def item_pages(item_id):
+    rows = fetch("SELECT * FROM items WHERE id=?", (item_id,))
+    if not rows:
+        return [make_page("Item not found")]
+    item = rows[0]
+    details = fetch("SELECT * FROM item_details WHERE item_id=?", (item_id,))
+    lines = []
+    if item["description"]:
+        lines.append(text(item["description"]))
+    if details:
+        d = details[0]
+        for label, key, suffix in [("Slot", "slot", ""), ("Type", "item_type", ""), ("Level requirement", "level_required", ""), ("Armour", "armor", ""), ("Weight", "weight", ""), ("Attack speed", "attack_speed_ms", " ms"), ("Attack range", "attack_range", ""), ("Buy price", "buy_price", ""), ("Sell price", "sell_price", "")]:
+            add_value(lines, label, d[key], suffix)
+        add_value(lines, "Classes", classes(d["classes_json"]))
+    stats = fetch("SELECT category,stat_name,value FROM item_stats WHERE item_id=? ORDER BY category,stat_name", (item_id,))
+    if stats:
+        lines.append("\n**Equipment stats**")
+        for r in stats:
+            add_value(lines, r["stat_name"], r["value"])
+    skills = fetch("SELECT kind,skill_name,raw_json FROM item_skills WHERE item_id=? ORDER BY kind,ordinal", (item_id,))
+    if skills:
+        lines.append("\n**Skill bonuses & effects**")
+        for r in skills:
+            raw = json.loads(r["raw_json"])
+            extra = f": {fmt_num(raw[1])}" if r["kind"] in {"skill_bonus", "skill_modifier"} and len(raw)>1 else ""
+            if r["kind"] == "proc_skill" and len(raw)>3 and isinstance(raw[3], (int,float)):
+                extra = f" ({raw[3]*100:g}% listed proc chance)"
+            lines.append(f"• {text(r['skill_name'] or 'Unknown')} — {r['kind'].replace('_',' ')}{extra}")
+    return pages_from_lines(item["name"], lines, f"Item ID: `{item_id}` • Reference snapshot v1.0.1")
+
+
+def source_pages(item_id):
+    name = fetch("SELECT name FROM items WHERE id=?", (item_id,))
+    rows = fetch("""SELECT DISTINCT m.id,m.name FROM mobs m JOIN (
+        SELECT mob_id FROM mob_drops WHERE item_id=? UNION SELECT mob_id FROM static_loot_links WHERE item_id=?
+        ) d ON d.mob_id=m.id ORDER BY m.name,m.id""", (item_id,item_id))
+    lines = [f"• {text(r['name'])} (`{r['id']}`)" + (" — community-reported" if r['id']==200490 else "") for r in rows]
+    return pages_from_lines(f"Drop sources: {name[0]['name'] if name else item_id}", lines or ["No known mob drop sources in this snapshot. This does not rule out other sources."], f"{len(rows)} known mob IDs • Not measured drop rates")
+
+
+def mob_pages(mob_id, section="stats"):
+    rows = fetch("SELECT * FROM mobs WHERE id=?", (mob_id,))
+    if not rows:
+        return [make_page("Mob not found")]
+    mob = row_to_mob(rows[0]); name = mob["name"]
+    if section == "stats":
+        e = make_mob_embed(mob); e.color = PURPLE
+        e.set_footer(text="Master's Grimoire • Reference values, not live measurements")
+        return [e]
+    if section == "drops":
+        rows = fetch("""SELECT d.item_id, COALESCE(i.name, min(d.item_name)) AS name FROM (
+            SELECT item_id,item_name FROM mob_drops WHERE mob_id=? UNION ALL SELECT item_id,item_name FROM static_loot_links WHERE mob_id=?
+            ) d LEFT JOIN items i ON i.id=d.item_id GROUP BY d.item_id ORDER BY name,d.item_id""", (mob_id,mob_id))
+        lines = [f"• {text(r['name'] or 'Unknown item')} (`{r['item_id']}`)" for r in rows]
+        intro = f"{len(rows):,} unique item IDs • Reference loot, not live drop rates"
+        if mob_id == 200490: intro += " • Crom associations are community-reported."
+        return pages_from_lines(f"Loot: {name}", lines, intro)
+    if section == "spawns":
+        rows = fetch("""SELECT s.*,z.name AS zone_name FROM mob_spawns s LEFT JOIN zones z ON z.id=s.zone_id WHERE s.mob_id=? ORDER BY s.zone_id,s.id""", (mob_id,))
+        lines = []
+        for r in rows:
+            timer = fmt_seconds(r['min_spawn_secs'])
+            if r['min_spawn_secs'] != r['max_spawn_secs']: timer += " – " + fmt_seconds(r['max_spawn_secs'])
+            coords = f"X {r['x']:g}, Z {r['z']:g}" if r['x'] is not None and r['z'] is not None else "Coordinates unavailable"
+            lines.append(f"**{text(r['zone_name'] or r['zone_key'] or 'Unknown zone')}** — {coords}\nReference respawn: {timer}")
+        return pages_from_lines(f"Spawns: {name}", lines, f"{len(rows)} spawn records • Not current server timers")
+    lines = []
+    details = fetch("SELECT raw_json FROM mob_details WHERE mob_id=?", (mob_id,))
+    if details:
+        data = json.loads(details[0]['raw_json'])
+        for note in data.get('notes') or []:
+            lines.append(f"• {text(note)}")
+    profiles = fetch("""SELECT s.*,p.quality_source FROM boss_mechanic_skills s JOIN boss_mechanics p ON p.profile_id=s.profile_id WHERE p.mob_id=? ORDER BY s.profile_id,s.ordinal""", (mob_id,))
+    if profiles:
+        lines.append("\n**Reference combat profiles**")
+        for r in profiles:
+            raw = json.loads(r['raw_json']); line = f"• **{text(r['skill_name'] or 'Unknown')}**"
+            if raw.get('damage') is not None: line += f" — {fmt_num(raw['damage'])} {text(raw.get('damageType') or 'damage')}"
+            if r['cooldown_seconds'] is not None: line += f" • CD {r['cooldown_seconds']:g}s"
+            if r['interval_seconds'] is not None: line += f" • interval {r['interval_seconds']:g}s"
+            line += f" ({text(r['quality_source'] or 'source unspecified')})"
+            lines.append(line)
+    skills = fetch("SELECT DISTINCT skill_id,skill_name FROM mob_skills WHERE mob_id=? ORDER BY skill_name", (mob_id,))
+    if skills:
+        lines.append("\n**Known skills**")
+        lines.extend(f"• {text(r['skill_name'] or 'Unknown')} (`{r['skill_id']}`)" for r in skills)
+    scripts = fetch("SELECT DISTINCT s.id,s.message FROM mob_scripts ms JOIN scripts s ON s.id=CAST(ms.extra AS INTEGER) WHERE ms.mob_id=? ORDER BY s.id", (mob_id,))
+    if scripts:
+        lines.append("\n**Script messages**")
+        lines.extend(f"• {text(str(r['message'] or 'No message').replace('<MN>',name))} (`{r['id']}`)" for r in scripts)
+    return pages_from_lines(f"Mechanics: {name}", lines, "Source estimates and scripts; not a guaranteed fight guide.")
+
+
+def skill_pages(skill_id):
+    rows = fetch("SELECT * FROM skills WHERE skill_id=?", (skill_id,))
+    if not rows: return [make_page("Skill not found")]
+    r = rows[0]; lines = []
+    for label,key,suffix in [("Target","target",""),("Damage type","damage_type",""),("Ability","ability",""),("Cast time","cast_seconds","s"),("Cooldown","cooldown_seconds","s"),("Range","range_m"," m"),("Maximum level","max_level","")]:
+        add_value(lines,label,r[key],suffix)
+    add_value(lines,"Classes",classes(r['classes_json']))
+    return pages_from_lines(r['name'], lines, f"Skill ID: `{skill_id}` • Available reference values")
+
+
+def zone_pages(zone_id):
+    rows = fetch("SELECT * FROM zones WHERE id=?",(zone_id,))
+    if not rows: return [make_page("Zone not found")]
+    r=rows[0]
+    n=fetch("SELECT COUNT(*) AS n FROM (SELECT mob_id FROM reference_spawns WHERE zone_id=? UNION SELECT mob_id FROM mob_spawns WHERE zone_id=?)",(zone_id,zone_id))[0]['n']
+    return [make_page(r['name'],f"Zone ID: `{zone_id}`\nKnown mob IDs: **{n:,}**\n\nChoose Browse Mobs to explore this zone's records.")]
+
+
+class SearchModal(discord.ui.Modal):
+    def __init__(self, owner, category):
+        super().__init__(title=f"Search {CATEGORIES[category]}")
+        self.owner=owner; self.category=category
+        self.query=discord.ui.TextInput(label="Name or ID", placeholder="Partial names work too", max_length=100)
+        self.add_item(self.query)
+
+    async def on_submit(self, interaction):
+        await show_results(interaction,self.owner,self.category,str(self.query.value))
+
+
+class Menu(discord.ui.View):
+    def __init__(self, owner):
+        super().__init__(timeout=900)
+        self.owner=owner
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner:
+            await interaction.response.send_message("Open your own menu with /grimoire.", ephemeral=True)
+            return False
+        return True
+
+    async def on_error(self, interaction, error, item):
+        import traceback
+        traceback.print_exception(type(error), error, error.__traceback__)
+        if not interaction.response.is_done():
+            await interaction.response.send_message("Couldn't open that record. Try /grimoire again.", ephemeral=True)
+        else:
+            await interaction.followup.send("Couldn't open that record. Try /grimoire again.",ephemeral=True)
+
+    def button(self, label, callback, row=0, style=discord.ButtonStyle.secondary, disabled=False):
+        b=discord.ui.Button(label=label, row=row, style=style, disabled=disabled)
+        b.callback=callback; self.add_item(b)
+
+    def home_button(self,row=0):
+        async def go(i): await show_home(i,self.owner)
+        self.button("Home",go,row)
+
+    def search_button(self,category,row=0,label="Search"):
+        async def go(i): await i.response.send_modal(SearchModal(self.owner,category))
+        self.button(label,go,row,discord.ButtonStyle.primary)
+
+    def select(self,options,callback,row=1,placeholder="Select a record"):
+        s=discord.ui.Select(options=options,row=row,placeholder=placeholder)
+        async def go(i): await callback(i,s.values[0])
+        s.callback=go; self.add_item(s)
+
+
+async def replace_message(interaction,embed,view):
+    await interaction.response.edit_message(embed=embed,view=view,allowed_mentions=discord.AllowedMentions.none())
+
+
+def home(owner):
+    e=make_page("📖 Master's Grimoire", "Explore Dal Riata's reference library. Choose a category to search by name or ID, or browse a zone.\n\n**Master database v1.0.1** • Includes Valley of the Ancients and Crom reference records.\nOnly you can see this menu.")
+    v=Menu(owner)
+    for category,label in CATEGORIES.items(): v.search_button(category,0,label)
+    async def bosses(i):
+        ev=make_page("Boss directory", "Choose a boss to view stats, drops, spawns and mechanics.")
+        vv=Menu(owner);vv.home_button();vv.search_button('mob')
+        opts=[discord.SelectOption(label=b['name'][:100],value=str(b['id'])) for b in BOSSES.values()]
+        async def chosen(inter,x): await show_detail(inter,owner,'mob',int(x))
+        vv.select(opts,chosen)
+        await replace_message(i,ev,vv)
+    async def valley(i): await show_detail(i,owner,'zone',27)
+    async def info(i):
+        counts=[f"**{label}:** {fetch(f'SELECT COUNT(*) AS n FROM {table}')[0]['n']:,}" for label,table in [('Items','items'),('Mobs','mobs'),('Skills','skills'),('Spawn records','mob_spawns')]]
+        ev=make_page("Database information", "\n".join(counts)+"\n\nStatic reference snapshot; not a live game feed. Missing and estimated values remain source-labeled where available.")
+        vv=Menu(owner);vv.home_button();await replace_message(i,ev,vv)
+    v.button("Boss Directory",bosses,1,discord.ButtonStyle.primary)
+    v.button("Valley of the Ancients",valley,1)
+    v.button("Database Info",info,1)
+    return e,v
+
+
+async def show_home(interaction,owner):
+    e,v=home(owner);await replace_message(interaction,e,v)
+
+
+async def show_results(interaction,owner,category,query,page=0,zone_id=None):
+    rows,total,page,last=search_records(category,query,page,zone_id)
+    title=f"{CATEGORIES[category]} • Search results" if zone_id is None else "Zone mobs"
+    e=make_page(title,f"{text(query)}\n**{total:,} matches** • Page {page+1}/{last+1}" + ("\nSelect a record below." if rows else "\nTry a different name or ID."))
+    v=Menu(owner);v.home_button();v.search_button(category)
+    if zone_id is not None:
+        async def zone_back(i): await show_detail(i,owner,'zone',zone_id)
+        v.button("Zone",zone_back)
+    if rows:
+        opts=[discord.SelectOption(label=str(r['name'])[:100] or 'Unknown',value=str(r['id']),description=f"ID: {r['id']}") for r in rows]
+        async def chosen(i,x): await show_detail(i,owner,category,int(x),back=(category,query,page,zone_id))
+        v.select(opts,chosen)
+    if last:
+        async def prev(i): await show_results(i,owner,category,query,page-1,zone_id)
+        async def nxt(i): await show_results(i,owner,category,query,page+1,zone_id)
+        v.button("Previous",prev,2,disabled=page==0);v.button("Next",nxt,2,disabled=page>=last)
+    await replace_message(interaction,e,v)
+
+
+async def show_detail(interaction,owner,category,record_id,section='stats',page=0,back=None):
+    if category=='item': pages=source_pages(record_id) if section=='sources' else item_pages(record_id)
+    elif category=='mob': pages=mob_pages(record_id,section)
+    elif category=='skill': pages=skill_pages(record_id)
+    else: pages=zone_pages(record_id)
+    page=max(0,min(page,len(pages)-1));v=Menu(owner);v.home_button();v.search_button(category)
+    if back is not None:
+        async def go_back(i): await show_results(i,owner,*back)
+        v.button("Back to Results",go_back)
+    def section_button(label,key):
+        async def go(i): await show_detail(i,owner,category,record_id,key,0,back)
+        v.button(label,go,1,discord.ButtonStyle.primary if section==key else discord.ButtonStyle.secondary,disabled=section==key)
+    if category=='item':
+        section_button('Stats','stats');section_button('Drop Sources','sources')
+    elif category=='mob':
+        for label,key in [('Stats','stats'),('Loot','drops'),('Spawns','spawns'),('Mechanics','mechanics')]: section_button(label,key)
+    elif category=='zone':
+        async def browse(i): await show_results(i,owner,'mob',f'Zone {record_id}',zone_id=record_id)
+        v.button('Browse Mobs',browse,1,discord.ButtonStyle.primary)
+    if len(pages)>1:
+        async def prev(i): await show_detail(i,owner,category,record_id,section,page-1,back)
+        async def nxt(i): await show_detail(i,owner,category,record_id,section,page+1,back)
+        v.button('Previous',prev,2,disabled=page==0);v.button('Next',nxt,2,disabled=page==len(pages)-1)
+    await replace_message(interaction,pages[page],v)
+
+
+@bot.tree.command(name="grimoire",description="Open the interactive Celtic Heroes encyclopedia")
+async def grimoire(interaction: discord.Interaction):
+    e,v=home(interaction.user.id)
+    await interaction.response.send_message(embed=e,view=v,ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+
+
 @bot.event
 async def on_ready():
-    print(f"Logged in as {bot.user}")
+    print(f"Logged in as {bot.user} • /grimoire interactive menu",flush=True)
 
 
-@bot.command()
-async def mob(ctx, *, name: str):
-    mob_data = find_mob(name)
-    if not mob_data:
-        await ctx.send("Mob not found.")
-        return
-
-    await ctx.send(embed=make_mob_embed(mob_data))
-
-
-@bot.command()
-async def dbstats(ctx):
-    with get_db() as conn:
-        mobs = conn.execute("SELECT COUNT(*) FROM mobs").fetchone()[0]
-        spawns = conn.execute("SELECT COUNT(*) FROM mob_spawns").fetchone()[0]
-        drops = conn.execute("SELECT COUNT(*) FROM mob_drops").fetchone()[0]
-        items = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] if conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='items'").fetchone() else 0
-        scripts = conn.execute("SELECT COUNT(*) FROM scripts").fetchone()[0] if conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='scripts'").fetchone() else 0
-
-    await ctx.send(
-        f"📚 Grimoire DB: **{mobs:,} mobs**, **{items:,} items**, "
-        f"**{spawns:,} spawns**, **{drops:,} drop rows**, **{scripts:,} scripts**"
-    )
-
-
-@bot.command()
-async def drops(ctx, *, name: str):
-    mob_data = find_mob(name)
-
-    if not mob_data:
-        await ctx.send("Mob not found.")
-        return
-
-    with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT item_name, item_id
-            FROM mob_drops
-            WHERE mob_id = ?
-            ORDER BY item_name
-            """,
-            (mob_data["id"],),
-        ).fetchall()
-
-    if not rows:
-        await ctx.send(f"No drops found for **{mob_data['name']}**.")
-        return
-
-    seen = set()
-    drops_list = []
-    for row in rows:
-        key = (row["item_name"], row["item_id"])
-        if key not in seen:
-            seen.add(key)
-            drops_list.append(f"• **{row['item_name']}** `{row['item_id']}`")
-
-    chunks = chunk_lines(drops_list, max_len=1000)
-
-    embed = discord.Embed(
-        title=f"Drops: {mob_data['name']}",
-        description=f"Mob ID: `{mob_data['id']}`\nUnique drops: **{len(drops_list):,}**",
-        color=discord.Color.gold(),
-    )
-
-    for i, chunk in enumerate(chunks[:5], start=1):
-        embed.add_field(name=f"Drop List {i}", value=chunk, inline=False)
-
-    if len(chunks) > 5:
-        embed.set_footer(text=f"Showing first 5 pages. {len(drops_list):,} total unique drops.")
-
-    await ctx.send(embed=embed)
-
-
-@bot.command(name="item")
-async def item_lookup(ctx, *, query: str):
-    search = query.lower().strip()
-
-    with get_db() as conn:
-        if search.isdigit():
-            rows = conn.execute(
-                """
-                SELECT DISTINCT item_id, item_name
-                FROM mob_drops
-                WHERE item_id = ?
-                ORDER BY item_name
-                """,
-                (int(search),),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT DISTINCT item_id, item_name
-                FROM mob_drops
-                WHERE LOWER(item_name) LIKE ?
-                ORDER BY item_name
-                LIMIT 10
-                """,
-                (f"%{search}%",),
-            ).fetchall()
-
-    if not rows:
-        await ctx.send("Item not found.")
-        return
-
-    if len(rows) > 1:
-        msg = "\n".join(f"• **{r['item_name']}** `{r['item_id']}`" for r in rows)
-        await ctx.send(f"Multiple matches:\n{msg}")
-        return
-
-    item_id = rows[0]["item_id"]
-    item_name = rows[0]["item_name"]
-
-    with get_db() as conn:
-        mobs = conn.execute(
-            """
-            SELECT DISTINCT m.name, m.id
-            FROM mob_drops d
-            JOIN mobs m ON m.id = d.mob_id
-            WHERE d.item_id = ?
-            ORDER BY m.name
-            """,
-            (item_id,),
-        ).fetchall()
-
-    dropped_by = "\n".join(f"• **{m['name']}** `{m['id']}`" for m in mobs) or "No mob drops found."
-
-    embed = discord.Embed(
-        title=item_name,
-        description=f"Item ID: `{item_id}`",
-        color=discord.Color.blue(),
-    )
-    embed.add_field(name="Dropped By", value=dropped_by[:1024], inline=False)
-
-    await ctx.send(embed=embed)
-
-
-@bot.command(name="itemdetail", aliases=["idetail", "detail"])
-async def item_detail(ctx, *, query: str):
-    search = query.lower().strip()
-
-    with get_db() as conn:
-        if search.isdigit():
-            row = conn.execute(
-                "SELECT * FROM items WHERE id = ? LIMIT 1",
-                (int(search),),
-            ).fetchone()
-        else:
-            row = conn.execute(
-                """
-                SELECT * FROM items
-                WHERE LOWER(name) LIKE ?
-                ORDER BY name
-                LIMIT 1
-                """,
-                (f"%{search}%",),
-            ).fetchone()
-
-    if not row:
-        await ctx.send("Item details not found.")
-        return
-
-    item = dict(row)
-    item_id = item.get("id")
-    name = item.get("name") or "Unknown Item"
-    description = item.get("description")
-    raw_text = item.get("raw_text")
-
-    embed = discord.Embed(
-        title=name,
-        description=f"Item ID: `{item_id}`",
-        color=discord.Color.blue(),
-    )
-
-    if description:
-        embed.add_field(name="Description", value=str(description)[:1024], inline=False)
-
-    if raw_text:
-        embed.add_field(name="Raw Data", value=f"```{str(raw_text)[:950]}```", inline=False)
-
-    await ctx.send(embed=embed)
-
-
-@bot.command(name="who_drops", aliases=["whodrops", "source", "sources"])
-async def who_drops(ctx, *, query: str):
-    await item_lookup(ctx, query=query)
-
-
-@bot.command(name="gsearch", aliases=["gfind", "lookup"])
-async def grimoire_search(ctx, *, query: str):
-    search_text = query.lower().strip()
-    alias_text = ALIASES.get(search_text, search_text)
-
-    boss_matches = []
-    for key, boss in BOSSES.items():
-        names = [key, boss["name"].lower()] + boss.get("aliases", [])
-        if any(alias_text in n for n in names):
-            boss_matches.append(f"• **{boss['name']}** `{boss['id']}`")
-
-    with get_db() as conn:
-        mob_rows = conn.execute(
-            """
-            SELECT DISTINCT id, name, level, stars
-            FROM mobs
-            WHERE search_name LIKE ?
-            ORDER BY COALESCE(level, 0) DESC, COALESCE(stars, 0) DESC
-            LIMIT 10
-            """,
-            (f"%{alias_text}%",),
-        ).fetchall()
-
-        item_rows = conn.execute(
-            """
-            SELECT DISTINCT item_id, item_name
-            FROM mob_drops
-            WHERE LOWER(item_name) LIKE ?
-            ORDER BY item_name
-            LIMIT 10
-            """,
-            (f"%{search_text}%",),
-        ).fetchall()
-
-    mob_matches = [
-        f"• **{m['name']}** `{m['id']}` — Lv {fmt_num(m['level'])}, {fmt_num(m['stars'])}★"
-        for m in mob_rows
-    ]
-
-    item_matches = [
-        f"• **{i['item_name']}** `{i['item_id']}`"
-        for i in item_rows
-    ]
-
-    if not boss_matches and not mob_matches and not item_matches:
-        await ctx.send("No results found.")
-        return
-
-    embed = discord.Embed(
-        title=f"Search Results: {query}",
-        color=discord.Color.purple(),
-    )
-
-    if boss_matches:
-        embed.add_field(name="Bosses", value="\n".join(boss_matches[:10]), inline=False)
-    if mob_matches:
-        embed.add_field(name="Mobs", value="\n".join(mob_matches[:10]), inline=False)
-    if item_matches:
-        embed.add_field(name="Items", value="\n".join(item_matches[:10]), inline=False)
-
-    await ctx.send(embed=embed)
-
-
-@bot.command(name="spawn", aliases=["spawns"])
-async def spawn_lookup(ctx, *, name: str):
-    mob_data = find_mob(name)
-
-    if not mob_data:
-        await ctx.send("Mob not found.")
-        return
-
-    with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT *
-            FROM mob_spawns
-            WHERE mob_id = ?
-            LIMIT 25
-            """,
-            (mob_data["id"],),
-        ).fetchall()
-
-    if not rows:
-        await ctx.send(f"No spawn records found for **{mob_data['name']}**.")
-        return
-
-    lines = []
-
-    for i, row in enumerate(rows, start=1):
-        keys = row.keys()
-
-        zone = (
-            row["zone_key"] if "zone_key" in keys else
-            row["zone_name"] if "zone_name" in keys else
-            f"Zone {row['zone_id']}" if "zone_id" in keys else
-            "Unknown Zone"
-        )
-
-        min_spawn = row["min_spawn_secs"] if "min_spawn_secs" in keys else None
-        max_spawn = row["max_spawn_secs"] if "max_spawn_secs" in keys else None
-
-        x = row["x"] if "x" in keys else None
-        y = row["y"] if "y" in keys else None
-        z = row["z"] if "z" in keys else None
-
-        timer = (
-            f"{fmt_seconds(min_spawn)} - {fmt_seconds(max_spawn)}"
-            if min_spawn != max_spawn
-            else fmt_seconds(min_spawn)
-        )
-
-        location = ""
-        if x is not None and z is not None:
-            location = f"\nCoords: `{x}, {y}, {z}`"
-
-        lines.append(
-            f"**{i}. {zone}**\n"
-            f"Respawn: `{timer}`"
-            f"{location}"
-        )
-
-    embed = discord.Embed(
-        title=f"Spawns: {mob_data['name']}",
-        description=f"Mob ID: `{mob_data['id']}`\nSpawn records: **{len(rows):,}**",
-        color=discord.Color.green(),
-    )
-
-    text = "\n\n".join(lines)
-
-    if len(text) > 4000:
-        text = text[:3900] + "\n\n*Too many spawn records to display.*"
-
-    embed.add_field(name="Known Spawn Locations", value=text, inline=False)
-    await ctx.send(embed=embed)
-
-
-@bot.command(name="boss")
-async def boss_lookup(ctx, *, name: str):
-    search = BOSS_ALIASES.get(name.lower().strip(), name)
-
-    mob = find_mob(search)
-
-    if not mob:
-        await ctx.send("Boss not found.")
-        return
-
-    embed = make_mob_embed(mob)
-    embed.color = discord.Color.gold()
-
-    with get_db() as conn:
-        drop_count = conn.execute(
-            """
-            SELECT COUNT(DISTINCT item_id)
-            FROM mob_drops
-            WHERE mob_id = ?
-            """,
-            (mob["id"],),
-        ).fetchone()[0]
-
-        spawn_count = conn.execute(
-            """
-            SELECT COUNT(*)
-            FROM mob_spawns
-            WHERE mob_id = ?
-            """,
-            (mob["id"],),
-        ).fetchone()[0]
-
-    embed.add_field(
-        name="Boss Tools",
-        value=(
-            f"Known Unique Drops: **{drop_count:,}**\n"
-            f"Spawn Records: **{spawn_count:,}**\n\n"
-            f"• `!drops {name}`\n"
-            f"• `!spawn {name}`\n"
-            f"• `!script {name}`"
-        ),
-        inline=False,
-    )
-
-    await ctx.send(embed=embed)
-
-
-@bot.command()
-async def tables(ctx):
-    with get_db() as conn:
-        rows = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-        ).fetchall()
-
-    await ctx.send("```" + "\n".join(row["name"] for row in rows) + "```")
-
-
-@bot.command()
-async def scriptcols(ctx):
-    with get_db() as conn:
-        ms_cols = conn.execute("PRAGMA table_info(mob_scripts)").fetchall()
-        s_cols = conn.execute("PRAGMA table_info(scripts)").fetchall()
-
-    mob_script_cols = "\n".join(row["name"] for row in ms_cols)
-    script_cols = "\n".join(row["name"] for row in s_cols)
-
-    await ctx.send(
-        "```"
-        "mob_scripts columns:\n"
-        f"{mob_script_cols}\n\n"
-        "scripts columns:\n"
-        f"{script_cols}"
-        "```"
-    )
-
-
-@bot.command()
-async def scriptstats(ctx):
-    with get_db() as conn:
-        mob_scripts = conn.execute("SELECT COUNT(*) FROM mob_scripts").fetchone()[0]
-        scripts = conn.execute("SELECT COUNT(*) FROM scripts").fetchone()[0]
-
-    await ctx.send(f"mob_scripts: {mob_scripts:,}\nscripts: {scripts:,}")
-
-
-@bot.command()
-async def scriptsample(ctx):
-    with get_db() as conn:
-        rows = conn.execute("SELECT * FROM mob_scripts LIMIT 10").fetchall()
-
-    msg = "\n".join(str(dict(r)) for r in rows)
-    await ctx.send(f"```{msg[:1900]}```")
-
-
-@bot.command()
-async def scriptsample2(ctx):
-    with get_db() as conn:
-        rows = conn.execute("SELECT * FROM scripts LIMIT 20").fetchall()
-
-    msg = "\n".join(str(dict(r)) for r in rows)
-    await ctx.send(f"```{msg[:1900]}```")
-
-
-@bot.command(name="script", aliases=["scripts", "mechanics", "ai"])
-async def script_lookup(ctx, *, name: str):
-    mob_data = find_mob(name)
-
-    if not mob_data:
-        await ctx.send("Mob not found.")
-        return
-
-    with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT
-                s.id,
-                s.message,
-                s.raw_text,
-                ms.extra
-            FROM mob_scripts ms
-            JOIN scripts s
-                ON s.id = CAST(ms.extra AS INTEGER)
-            WHERE ms.mob_id = ?
-            ORDER BY s.id
-            LIMIT 25
-            """,
-            (mob_data["id"],),
-        ).fetchall()
-
-    if not rows:
-        await ctx.send(
-            f"No readable scripts found for **{mob_data['name']}** "
-            f"(ID: {mob_data['id']})."
-        )
-        return
-
-    lines = []
-    seen = set()
-
-    for row in rows:
-        script_id = row["id"]
-        message = row["message"] or "No message"
-        message = str(message).replace("<MN>", mob_data["name"])
-
-        key = (script_id, message)
-        if key in seen:
-            continue
-        seen.add(key)
-
-        lines.append(f"• **Script `{script_id}`**\n{message}")
-
-    chunks = chunk_lines(lines, max_len=1000)
-
-    embed = discord.Embed(
-        title=f"Scripts: {mob_data['name']}",
-        description=(
-            f"Mob ID: `{mob_data['id']}`\n"
-            f"Readable scripts found: **{len(lines)}**"
-        ),
-        color=discord.Color.dark_purple(),
-    )
-
-    for i, chunk in enumerate(chunks[:5], start=1):
-        embed.add_field(name=f"Script Group {i}", value=chunk, inline=False)
-
-    if len(chunks) > 5:
-        embed.set_footer(text="Showing first 5 pages of scripts.")
-
-    await ctx.send(embed=embed)
-
-
-bot.run(TOKEN)
+if __name__ == "__main__":
+    bot.run(TOKEN)
