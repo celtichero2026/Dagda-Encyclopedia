@@ -1,5 +1,7 @@
 import os
 import json
+import io
+import re
 from contextlib import contextmanager
 from urllib.parse import quote
 import gzip
@@ -453,7 +455,7 @@ def chunk_lines(lines, max_len=1000):
     return chunks
 
 
-# Grimoire interactive interface. All results use one private Discord message.
+# Private browsing with explicit public sharing and copyable exports.
 PURPLE = 0x9474D5
 PAGE_SIZE = 15
 CATEGORIES = {"item": "Items & Gear", "mob": "Mobs & Bosses", "skill": "Skills", "zone": "Zones"}
@@ -531,35 +533,106 @@ def add_value(lines, label, value, suffix=""):
         lines.append(f"**{label}:** {text(fmt_num(value))}{suffix}")
 
 
+def signed_stat(value):
+    if isinstance(value, (int, float)):
+        return ('+' if value > 0 else '') + fmt_num(value)
+    return fmt_num(value)
+
+
 def item_pages(item_id):
     rows = fetch("SELECT * FROM items WHERE id=?", (item_id,))
     if not rows:
         return [make_page("Item not found")]
     item = rows[0]
     details = fetch("SELECT * FROM item_details WHERE item_id=?", (item_id,))
+    sources = fetch("SELECT source_key,raw_json FROM item_sources WHERE item_id=? ORDER BY source_key", (item_id,))
+    raw = {r['source_key']: json.loads(r['raw_json']) for r in sources}
+    codex = raw.get('codex_items', {})
     lines = []
-    if item["description"]:
-        lines.append(text(item["description"]))
+    # Show gameplay values before flavor text so equipment is easy to compare.
     if details:
         d = details[0]
-        for label, key, suffix in [("Slot", "slot", ""), ("Type", "item_type", ""), ("Level requirement", "level_required", ""), ("Armour", "armor", ""), ("Weight", "weight", ""), ("Attack speed", "attack_speed_ms", " ms"), ("Attack range", "attack_range", ""), ("Buy price", "buy_price", ""), ("Sell price", "sell_price", "")]:
+        for label, key, suffix in [("Slot", "slot", ""), ("Type", "item_type", ""), ("Level requirement", "level_required", "")]:
             add_value(lines, label, d[key], suffix)
         add_value(lines, "Classes", classes(d["classes_json"]))
-    stats = fetch("SELECT category,stat_name,value FROM item_stats WHERE item_id=? ORDER BY category,stat_name", (item_id,))
-    if stats:
-        lines.append("\n**Equipment stats**")
+        equipment = []
+        for label, key, suffix in [("Armour", "armor", ""), ("Weight", "weight", ""), ("Attack speed", "attack_speed_ms", " ms"), ("Attack range", "attack_range", "")]:
+            add_value(equipment, label, d[key], suffix)
+        stats = fetch("SELECT category,stat_name,value FROM item_stats WHERE item_id=? ORDER BY category,stat_name", (item_id,))
+        groups = {}
         for r in stats:
-            add_value(lines, r["stat_name"], r["value"])
+            if r['category'] == 'resistance_or_resource' and r['stat_name'] == 'Armour' and d['armor'] == r['value']:
+                continue  # Armour is present in both normalized fields; display it once.
+            groups.setdefault(r['category'], []).append((r['stat_name'], r['value']))
+        if equipment:
+            lines.extend(["\n**Equipment**", *equipment])
+        for category, label in [("attribute", "Attributes"), ("damage", "Damage"), ("resistance_or_resource", "Combat stats & resistances"), ("ability", "Abilities"), ("evasion", "Evasions"), ("requirement", "Attribute requirements")]:
+            if category in groups:
+                lines.append(f"\n**{label}**")
+                for name, value in groups[category]:
+                    if category == 'damage' and name != 'Fishing Power':
+                        name += ' Damage'
+                    shown = fmt_num(value) if category == 'requirement' else signed_stat(value)
+                    lines.append(f"• {text(name)}: **{text(shown)}**")
+        if codex.get('rg'):
+            lines.append("\n**Regeneration per tick**")
+            for name, value in codex['rg'].items():
+                lines.append(f"• {text(name)}: **{text(signed_stat(value))}**")
+    else:
+        # A few older items exist only in the earlier JS snapshot. Do not invent
+        # missing data or mix older stats into a newer Codex record.
+        legacy = next((v for k,v in raw.items() if k.startswith('grimoire_js_')), {})
+        old = legacy.get('stats') or {}
+        if old:
+            lines.append("*Stats from the earlier reference snapshot.*")
+            for label,key in [('Slot','slot'),('Level requirement','levelReq'),('Classes','classReq'),('Armour','armour'),('Weight','weight')]:
+                add_value(lines,label,old.get(key))
+            for key,label in [('attributes','Attributes & stats'),('abilities','Abilities'),('resists','Resistances (source labels)'),('evasions','Evasions'),('skillBonuses','Skill bonuses (source labels)')]:
+                if old.get(key):
+                    lines.append(f"\n**{label}**")
+                    for name,value in old[key]:
+                        lines.append(f"• {text(name)}: **{text(signed_stat(value))}**")
+        else:
+            lines.append("*No structured equipment stats in this reference record.*")
+
     skills = fetch("SELECT kind,skill_name,raw_json FROM item_skills WHERE item_id=? ORDER BY kind,ordinal", (item_id,))
-    if skills:
-        lines.append("\n**Skill bonuses & effects**")
-        for r in skills:
-            raw = json.loads(r["raw_json"])
-            extra = f": {fmt_num(raw[1])}" if r["kind"] in {"skill_bonus", "skill_modifier"} and len(raw)>1 else ""
-            if r["kind"] == "proc_skill" and len(raw)>3 and isinstance(raw[3], (int,float)):
-                extra = f" ({raw[3]*100:g}% listed proc chance)"
-            lines.append(f"• {text(r['skill_name'] or 'Unknown')} — {r['kind'].replace('_',' ')}{extra}")
-    return pages_from_lines(item["name"], lines, f"Item ID: `{item_id}` • Reference snapshot v1.0.1")
+    skill_groups = {}
+    for r in skills:
+        values = json.loads(r['raw_json'])
+        name = text(r['skill_name'] or 'Unknown')
+        kind = r['kind']
+        if kind in {'skill_bonus', 'skill_modifier'} and len(values)>1:
+            value = text(signed_stat(values[1]))
+            if kind == 'skill_bonus':
+                line = f"• {name}: **{value} skill points**"
+            else:
+                line = f"• {name}: **{value} potency**"
+        elif kind == 'proc_skill':
+            chance = values[3] if len(values)>3 else None
+            # Standard source values are fractions; avoid presenting outliers as percentages.
+            extra = f" — {chance*100:g}% chance" if isinstance(chance,(int,float)) and 0<=chance<=1 else ''
+            line = f"• {name}{extra}"
+        else:
+            line = f"• {name}"
+        skill_groups.setdefault(kind, []).append(line)
+    for kind,label in [('skill_bonus','Skill point increases'),('skill_modifier','Skill damage / effect bonuses'),('granted_skill','Granted skills'),('proc_skill','Triggered skills (procs)')]:
+        if skill_groups.get(kind):
+            lines.extend([f"\n**{label}**", *skill_groups[kind]])
+    for key,label,suffix in [('cd','Skill cooldown reductions','%'),('sh','Healing when casting a skill','')]:
+        if codex.get(key):
+            lines.append(f"\n**{label}**")
+            for name,value in codex[key]:
+                shown = fmt_num(value) if key == 'cd' else signed_stat(value)
+                lines.append(f"• {text(name)}: **{text(shown)}{suffix}**")
+    if item['description']:
+        lines.extend(["\n**Description**",text(item['description'])])
+    if details:
+        prices = []
+        for label,key in [('Buy price','buy_price'),('Sell price','sell_price')]:
+            add_value(prices,label,d[key])
+        if prices:
+            lines.extend(["\n**Vendor prices**",*prices])
+    return pages_from_lines(item['name'], lines, f"Item ID: `{item_id}` • Reference snapshot v1.0.1")
 
 
 def source_pages(item_id):
@@ -569,6 +642,113 @@ def source_pages(item_id):
         ) d ON d.mob_id=m.id ORDER BY m.name,m.id""", (item_id,item_id))
     lines = [f"• {text(r['name'])} (`{r['id']}`)" + (" — community-reported" if r['id']==200490 else "") for r in rows]
     return pages_from_lines(f"Drop sources: {name[0]['name'] if name else item_id}", lines or ["No known mob drop sources in this snapshot. This does not rule out other sources."], f"{len(rows)} known mob IDs • Not measured drop rates")
+
+
+# These are observed naming prefixes, not measured drop probabilities.
+LOOT_TIERS = ("Lesser", "Minor", "Greater", "Grand", "Mighty", "Majestic", "Royal", "Imperial", "Godly", "Divine", "Dark", "Shadow", "Void", "Darkscale", "Shadowscale", "Voidscale", "Darksworn", "Shadowsworn", "Voidsworn", "Condemned", "Defiled", "Accursed", "Maledicted", "Other / unclassified")
+LOOT_CLASSES = ("Warrior", "Ranger", "Rogue", "Mage", "Druid", "No listed class")
+LOOT_PAGE_SIZE = 15
+
+
+def loot_rows(mob_id):
+    rows = fetch("""SELECT d.item_id, COALESCE(i.name, min(d.item_name)) AS name,
+        details.slot, details.classes_json FROM (
+        SELECT item_id,item_name FROM mob_drops WHERE mob_id=? UNION ALL
+        SELECT item_id,item_name FROM static_loot_links WHERE mob_id=?
+        ) d LEFT JOIN items i ON i.id=d.item_id
+        LEFT JOIN item_details details ON details.item_id=d.item_id
+        GROUP BY d.item_id ORDER BY name COLLATE NOCASE,d.item_id""", (mob_id,mob_id))
+    result = []
+    for r in rows:
+        name = r['name'] or 'Unknown item'
+        prefix = name.split()[0].casefold() if name.split() else ''
+        tier = next((t for t in LOOT_TIERS[:-1] if t.casefold()==prefix), LOOT_TIERS[-1])
+        cls = classes(r['classes_json'])
+        slot = r['slot'] or 'Unspecified'
+        # The data labels Crom charms as Misc. Make them easy to find by name.
+        if slot == 'Misc' and re.search(r'\bcharm\b', name, re.I):
+            slot = 'Charm'
+        result.append({'id':r['item_id'], 'name':name, 'tier':tier, 'slot':slot,
+                       'classes':tuple(cls.split(', ')) if cls else ()})
+    return result
+
+
+def filter_loot(rows, filters):
+    query = filters.get('query', '').strip().casefold()
+    selected_class = filters.get('class', '')
+    return [r for r in rows if
+        (not filters.get('tier') or r['tier']==filters['tier']) and
+        (not filters.get('slot') or r['slot']==filters['slot']) and
+        (not selected_class or (selected_class=='No listed class' and not r['classes']) or selected_class in r['classes']) and
+        (not query or all(word in (r['name'].casefold()+' '+str(r['id'])) for word in query.split()))]
+
+
+def loot_pages(mob_id, name, rows, filters, total=None):
+    total = len(rows) if total is None else total
+    active = ' • '.join(text(filters[k]) for k in ('tier','class','slot','query') if filters.get(k)) or 'All drops'
+    intro = f"**{len(rows):,} of {total:,} unique item IDs** • {active}\nReference loot, not live drop rates."
+    if mob_id == 200490:
+        intro += " Crom associations are community-reported."
+    groups = [rows[i:i+LOOT_PAGE_SIZE] for i in range(0,len(rows),LOOT_PAGE_SIZE)] or [[]]
+    pages=[]
+    for index, group in enumerate(groups):
+        lines=[f"• {text(r['name'])} (`{r['id']}`)" for r in group]
+        e=make_page(f"Loot: {name}", intro+'\n\n'+ ('\n'.join(lines) if lines else 'No matching drops. Change or clear the filters.'))
+        e.set_footer(text=f"Master's Grimoire • Page {index+1}/{len(groups)} • Select an item below for stats")
+        pages.append(e)
+    return pages
+
+
+def plain_text(value):
+    value = str(value or '').replace('**','').replace('`','')
+    return re.sub(r'\\([*_~|>\\])', r'\1', value)
+
+
+def export_pages(pages):
+    blocks=[]
+    for idx,e in enumerate(pages):
+        lines=[plain_text(e.title)]
+        if len(pages)>1: lines.append(f"Page {idx+1}/{len(pages)}")
+        if e.description: lines.extend(['',plain_text(e.description)])
+        for f in e.fields:
+            if f.name and f.name != '\u200b': lines.append(plain_text(f.name))
+            lines.append(plain_text(f.value))
+        if e.footer.text: lines.extend(['',plain_text(e.footer.text)])
+        blocks.append('\n'.join(lines))
+    return '\n\n'.join(blocks)
+
+
+def loot_export(mob_id, name, rows, filters, total):
+    active=' | '.join(f'{k.title()}: {v}' for k,v in filters.items() if v) or 'All drops'
+    lines=[f'Loot: {name}', f'{len(rows)} of {total} unique item IDs', active,
+           'Reference loot, not live drop rates.']
+    if mob_id==200490: lines.append('Crom associations are community-reported.')
+    lines.append('')
+    lines.extend(f"{r['name']} (ID: {r['id']}) | {r['slot']} | {', '.join(r['classes']) or 'No listed class'}" for r in rows)
+    if not rows: lines.append('No matching drops.')
+    return '\n'.join(lines)
+
+
+def export_file(content, filename):
+    return discord.File(io.BytesIO(content.encode('utf-8')), filename=filename)
+
+
+async def share_record(interaction, pages, page, content, filename):
+    kwargs={'embed':pages[page], 'ephemeral':False, 'allowed_mentions':discord.AllowedMentions.none()}
+    # Long records get a complete text attachment, not just the visible page.
+    if len(pages)>1:
+        kwargs['file']=export_file(content,filename)
+    await interaction.response.send_message(**kwargs)
+
+
+async def copy_record(interaction, content, filename):
+    kwargs={'ephemeral':True, 'allowed_mentions':discord.AllowedMentions.none()}
+    if len(content.encode('utf-16-le'))//2 <= 1800 and '```' not in content:
+        kwargs['content']='```text\n'+content+'\n```'
+    else:
+        kwargs['content']='Complete copyable text export:'
+        kwargs['file']=export_file(content,filename)
+    await interaction.response.send_message(**kwargs)
 
 
 def mob_pages(mob_id, section="stats"):
@@ -581,13 +761,7 @@ def mob_pages(mob_id, section="stats"):
         e.set_footer(text="Master's Grimoire • Reference values, not live measurements")
         return [e]
     if section == "drops":
-        rows = fetch("""SELECT d.item_id, COALESCE(i.name, min(d.item_name)) AS name FROM (
-            SELECT item_id,item_name FROM mob_drops WHERE mob_id=? UNION ALL SELECT item_id,item_name FROM static_loot_links WHERE mob_id=?
-            ) d LEFT JOIN items i ON i.id=d.item_id GROUP BY d.item_id ORDER BY name,d.item_id""", (mob_id,mob_id))
-        lines = [f"• {text(r['name'] or 'Unknown item')} (`{r['item_id']}`)" for r in rows]
-        intro = f"{len(rows):,} unique item IDs • Reference loot, not live drop rates"
-        if mob_id == 200490: intro += " • Crom associations are community-reported."
-        return pages_from_lines(f"Loot: {name}", lines, intro)
+        return loot_pages(mob_id, name, loot_rows(mob_id), {})
     if section == "spawns":
         rows = fetch("""SELECT s.*,z.name AS zone_name FROM mob_spawns s LEFT JOIN zones z ON z.id=s.zone_id WHERE s.mob_id=? ORDER BY s.zone_id,s.id""", (mob_id,))
         lines = []
@@ -695,7 +869,7 @@ async def replace_message(interaction,embed,view):
 
 
 def home(owner):
-    e=make_page("📖 Master's Grimoire", "Explore Dal Riata's reference library. Choose a category to search by name or ID, or browse a zone.\n\n**Master database v1.0.1** • Includes Valley of the Ancients and Crom reference records.\nOnly you can see this menu.")
+    e=make_page("📖 Master's Grimoire", "Explore Dal Riata's reference library. Choose a category to search by name or ID, or browse a zone.\n\n**Master database v1.0.1** • Includes Valley of the Ancients and Crom reference records.\nBrowse privately, then use Share or Copy Text on a record.")
     v=Menu(owner)
     for category,label in CATEGORIES.items(): v.search_button(category,0,label)
     async def bosses(i):
@@ -739,17 +913,87 @@ async def show_results(interaction,owner,category,query,page=0,zone_id=None):
     await replace_message(interaction,e,v)
 
 
-async def show_detail(interaction,owner,category,record_id,section='stats',page=0,back=None):
+class LootNameModal(discord.ui.Modal):
+    def __init__(self, owner, mob_id, filters, back):
+        super().__init__(title='Filter loot by name or ID')
+        self.owner=owner; self.mob_id=mob_id; self.filters=dict(filters); self.back=back
+        self.query=discord.ui.TextInput(label='Name or ID (blank clears filter)', required=False,
+            default=filters.get('query',''), max_length=100)
+        self.add_item(self.query)
+
+    async def on_submit(self, interaction):
+        if interaction.user.id != self.owner:
+            await interaction.response.send_message('Open your own menu with /grimoire.',ephemeral=True)
+            return
+        await show_loot(interaction,self.owner,self.mob_id,dict(self.filters,query=str(self.query.value).strip()),back=self.back)
+
+
+async def show_loot(interaction,owner,mob_id,filters=None,page=0,back=None):
+    filters=dict(filters or {})
+    mobs=fetch('SELECT name FROM mobs WHERE id=?',(mob_id,))
+    name=mobs[0]['name'] if mobs else str(mob_id)
+    all_rows=loot_rows(mob_id)
+    rows=filter_loot(all_rows,filters)
+    pages=loot_pages(mob_id,name,rows,filters,len(all_rows))
+    page=max(0,min(page,len(pages)-1))
+    v=Menu(owner)
+    async def boss(i): await show_detail(i,owner,'mob',mob_id,back=back)
+    async def search(i): await i.response.send_modal(LootNameModal(owner,mob_id,filters,back))
+    async def clear(i): await show_loot(i,owner,mob_id,back=back)
+    content=loot_export(mob_id,name,rows,filters,len(all_rows))
+    filename=f'grimoire-loot-{mob_id}.txt'
+    async def share(i): await share_record(i,pages,page,content,filename)
+    async def copy(i): await copy_record(i,content,filename)
+    v.button('Boss Stats',boss);v.button('Filter Name',search,style=discord.ButtonStyle.primary)
+    v.button('Clear',clear);v.button('Share',share,style=discord.ButtonStyle.success);v.button('Copy Text',copy)
+    def add_filter(key,label,values,row):
+        values=list(values)
+        opts=[discord.SelectOption(label=f'All {label}',value='__all__',default=not filters.get(key))]
+        opts.extend(discord.SelectOption(label=x[:100],value=x,default=filters.get(key)==x) for x in values)
+        async def chosen(i,x):
+            await show_loot(i,owner,mob_id,dict(filters,**{key:'' if x=='__all__' else x}),back=back)
+        v.select(opts,chosen,row,placeholder=f'Filter by {label.lower()}')
+    add_filter('tier','Tiers',[t for t in LOOT_TIERS if any(r['tier']==t for r in all_rows)],1)
+    add_filter('class','Classes',[c for c in LOOT_CLASSES if any(c in r['classes'] or (c=='No listed class' and not r['classes']) for r in all_rows)],2)
+    add_filter('slot','Slots',sorted({r['slot'] for r in all_rows}),3)
+    visible=rows[page*LOOT_PAGE_SIZE:(page+1)*LOOT_PAGE_SIZE]
+    opts=[]
+    if page>0: opts.append(discord.SelectOption(label='← Previous page',value='prev'))
+    if page<len(pages)-1: opts.append(discord.SelectOption(label='Next page →',value='next'))
+    opts.extend(discord.SelectOption(label=r['name'][:100],value=str(r['id']),description=f"ID {r['id']} • {r['slot']}"[:100]) for r in visible if r['id'] is not None)
+    if opts:
+        async def chosen_item(i,x):
+            if x in ('prev','next'):
+                await show_loot(i,owner,mob_id,filters,page+(-1 if x=='prev' else 1),back)
+            else:
+                await show_detail(i,owner,'item',int(x),loot_back=(mob_id,filters,page,back))
+        v.select(opts,chosen_item,4,placeholder='Open item stats or change page')
+    await replace_message(interaction,pages[page],v)
+
+
+async def show_detail(interaction,owner,category,record_id,section='stats',page=0,back=None,loot_back=None):
+    if category=='mob' and section=='drops':
+        await show_loot(interaction,owner,record_id,back=back)
+        return
     if category=='item': pages=source_pages(record_id) if section=='sources' else item_pages(record_id)
     elif category=='mob': pages=mob_pages(record_id,section)
     elif category=='skill': pages=skill_pages(record_id)
     else: pages=zone_pages(record_id)
     page=max(0,min(page,len(pages)-1));v=Menu(owner);v.home_button();v.search_button(category)
-    if back is not None:
+    if loot_back is not None:
+        async def go_loot(i): await show_loot(i,owner,*loot_back)
+        v.button("Back to Loot",go_loot)
+    elif back is not None:
         async def go_back(i): await show_results(i,owner,*back)
         v.button("Back to Results",go_back)
+    content=export_pages(pages)
+    filename=f'grimoire-{category}-{record_id}-{section}.txt'
+    async def share(i): await share_record(i,pages,page,content,filename)
+    async def copy(i): await copy_record(i,content,filename)
+    v.button('Share',share,style=discord.ButtonStyle.success)
+    v.button('Copy Text',copy)
     def section_button(label,key):
-        async def go(i): await show_detail(i,owner,category,record_id,key,0,back)
+        async def go(i): await show_detail(i,owner,category,record_id,key,0,back,loot_back)
         v.button(label,go,1,discord.ButtonStyle.primary if section==key else discord.ButtonStyle.secondary,disabled=section==key)
     if category=='item':
         section_button('Stats','stats');section_button('Drop Sources','sources')
@@ -759,8 +1003,8 @@ async def show_detail(interaction,owner,category,record_id,section='stats',page=
         async def browse(i): await show_results(i,owner,'mob',f'Zone {record_id}',zone_id=record_id)
         v.button('Browse Mobs',browse,1,discord.ButtonStyle.primary)
     if len(pages)>1:
-        async def prev(i): await show_detail(i,owner,category,record_id,section,page-1,back)
-        async def nxt(i): await show_detail(i,owner,category,record_id,section,page+1,back)
+        async def prev(i): await show_detail(i,owner,category,record_id,section,page-1,back,loot_back)
+        async def nxt(i): await show_detail(i,owner,category,record_id,section,page+1,back,loot_back)
         v.button('Previous',prev,2,disabled=page==0);v.button('Next',nxt,2,disabled=page==len(pages)-1)
     await replace_message(interaction,pages[page],v)
 
